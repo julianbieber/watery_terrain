@@ -67,7 +67,9 @@ const DRY_DEPTH: f32 = DRY_DEPTH_MM as f32 / 1000.0;
 
 const WATER_DENSITY_RATIO: f32 = 2.0;
 
-const WATER_DRAG_PER_SECOND: f32 = 12.0;
+const WATER_DRAG_PER_SECOND: f32 = 24.0;
+
+const RISE_SMOOTHING_SECONDS: f32 = 0.1;
 
 const SPHERE_DRAG_COEFFICIENT: f32 = 0.47;
 
@@ -256,16 +258,33 @@ pub struct WaterAtObjects(pub EntityHashMap<WaterColumn>);
 
 /// The water an object floats in, measured just past its rim where the object
 /// does not disturb it: depth in metres above the `ground` under the object's
-/// centre, and horizontal velocity in metres per second.
+/// centre, horizontal velocity in metres per second, and `rise`, the metres
+/// per second at which the surface at the object goes up, averaged over about
+/// the last tenth of a second.
 #[derive(Clone, Copy, Debug)]
 pub struct WaterColumn {
     pub depth: f32,
     pub ground: f32,
     pub velocity: Vec2,
+    pub rise: f32,
 }
 
 fn ambient_surface(column: &WaterColumn) -> f32 {
     column.ground + column.depth
+}
+
+fn smoothed_rise(previous: &WaterColumn, column: &WaterColumn, elapsed: f32) -> f32 {
+    if previous.depth <= DRY_DEPTH || column.depth <= DRY_DEPTH {
+        return 0.0;
+    }
+    let elapsed = elapsed.max(f32::EPSILON);
+    let climbed = ambient_surface(column) - ambient_surface(previous);
+    let blend = -(-elapsed / RISE_SMOOTHING_SECONDS).exp_m1();
+    previous.rise + (climbed / elapsed - previous.rise) * blend
+}
+
+fn heave_drag(column: &WaterColumn, velocity: f32, submerged: f32) -> f32 {
+    (column.rise - velocity) * WATER_DRAG_PER_SECOND * submerged
 }
 
 pub(crate) fn submerged_fraction(column: &WaterColumn, height: f32, radius: f32) -> f32 {
@@ -355,26 +374,36 @@ fn apply_water_forces(
         }
         let velocity = forces.linear_velocity();
         let lift = gravity.0.length() * WATER_DENSITY_RATIO * submerged;
-        let vertical_drag = -velocity.y * WATER_DRAG_PER_SECOND * submerged;
+        let vertical_drag = heave_drag(column, velocity.y, submerged);
         let current = acceleration_from_current(column, velocity.xz(), w.radius, submerged);
         forces.apply_linear_acceleration(Vec3::new(current.x, lift + vertical_drag, current.y));
     }
 }
 
-fn store_water_samples(readback: On<ReadbackComplete>, mut water: ResMut<WaterAtObjects>) {
+fn store_water_samples(
+    readback: On<ReadbackComplete>,
+    mut water: ResMut<WaterAtObjects>,
+    time: Res<Time>,
+    mut last_stored: Local<f64>,
+) {
     let samples: WaterSamples = readback.to_shader_type();
-    water.0.clear();
+    let now = time.elapsed_secs_f64();
+    let elapsed = (now - *last_stored) as f32;
+    *last_stored = now;
+    let previous = std::mem::take(&mut water.0);
     for sample in &samples.items[..samples.count as usize] {
         let bits = u64::from(sample.entity.x) | (u64::from(sample.entity.y) << 32);
         if let Some(entity) = Entity::try_from_bits(bits) {
-            water.0.insert(
-                entity,
-                WaterColumn {
-                    depth: sample.depth,
-                    ground: sample.ground,
-                    velocity: sample.velocity,
-                },
-            );
+            let mut column = WaterColumn {
+                depth: sample.depth,
+                ground: sample.ground,
+                velocity: sample.velocity,
+                rise: 0.0,
+            };
+            if let Some(previous) = previous.get(&entity) {
+                column.rise = smoothed_rise(previous, &column, elapsed);
+            }
+            water.0.insert(entity, column);
         }
     }
 }
@@ -1104,6 +1133,7 @@ mod tests {
             depth: surface,
             ground: 0.0,
             velocity: Vec2::ZERO,
+            rise: 0.0,
         }
     }
 
@@ -1158,5 +1188,58 @@ mod tests {
             acceleration_from_current(&column, Vec2::ZERO, 1.0, 0.0),
             Vec2::ZERO
         );
+    }
+
+    #[test]
+    fn object_rising_with_the_water_feels_no_heave_drag() {
+        let column = WaterColumn {
+            rise: 0.4,
+            ..water(5.0)
+        };
+        assert_eq!(heave_drag(&column, 0.4, 0.5), 0.0);
+    }
+
+    #[test]
+    fn rising_water_carries_a_still_object_up() {
+        let column = WaterColumn {
+            rise: 0.4,
+            ..water(5.0)
+        };
+        assert!(heave_drag(&column, 0.0, 0.5) > 0.0);
+    }
+
+    #[test]
+    fn still_water_brakes_a_sinking_object() {
+        assert!(heave_drag(&water(5.0), -1.0, 0.5) > 0.0);
+    }
+
+    fn rise_after(samples: u32, elapsed: f32) -> f32 {
+        let mut column = water(5.0);
+        for _ in 0..samples {
+            let mut next = water(column.depth + 0.5 * elapsed);
+            next.rise = smoothed_rise(&column, &next, elapsed);
+            column = next;
+        }
+        column.rise
+    }
+
+    #[test]
+    fn rise_settles_on_the_speed_of_a_steadily_climbing_surface() {
+        assert!((rise_after(60, 1.0 / 60.0) - 0.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn rise_does_not_depend_on_how_often_the_water_is_sampled() {
+        assert!((rise_after(6, 1.0 / 60.0) - rise_after(3, 1.0 / 30.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn samples_stored_at_the_same_time_keep_the_rise_finite() {
+        assert!(smoothed_rise(&water(5.0), &water(5.01), 0.0).is_finite());
+    }
+
+    #[test]
+    fn water_arriving_at_a_dry_object_does_not_count_as_rising() {
+        assert_eq!(smoothed_rise(&water(0.0), &water(5.0), 0.1), 0.0);
     }
 }
