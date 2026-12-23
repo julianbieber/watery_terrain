@@ -85,18 +85,31 @@ struct Sources {
 
 @group(0) @binding(11) var other_scratch: texture_storage_2d<r32float, read>;
 
+// The wind relative to the prevailing one, row after row of WIND_DIM cells over
+// the whole world: how many metres off a place its waves are looked up, its
+// pressure head, its crest spacing, and the share of the head each wave train
+// has, a byte each.
+struct WindCell {
+    shift_x: f32,
+    shift_z: f32,
+    strength: f32,
+    stretch: f32,
+    trains: u32,
+}
+
+@group(0) @binding(12) var<storage, read> wind_field: array<WindCell>;
+
 struct SimParams {
     id: i32,
     object: u32,
     window_origin: vec2u,
     chunk: vec2u,
     step: u32,
-    wind_phase: f32,
-    wind_direction: vec2f,
-    wind_cycles_per_meter: f32,
     wind_head: f32,
-    wind_speed: f32,
-    padding: u32,
+    wind_phases: vec4f,
+    wind_cycles_per_meter_x: vec4f,
+    wind_cycles_per_meter_z: vec4f,
+    wind_speeds: vec4f,
 };
 var<immediate> sim: SimParams;
 
@@ -363,41 +376,94 @@ fn critical_flow(flow: f32, depth: f32) -> f32 {
     return clamp(flow, -limit, limit);
 }
 
-fn wind_head(cell: vec2i) -> f32 {
-    let cycles = dot(sim.wind_direction, world_of_window(vec2f(cell))) * sim.wind_cycles_per_meter - sim.wind_phase;
-    return sim.wind_head * sin(TAU * fract(cycles));
+const WIND_DIM: u32 = constants::WIND_DIM;
+
+struct LocalWind {
+    shift: vec2f,
+    strength: f32,
+    stretch: f32,
+    trains: vec4f,
 }
 
-fn wind_response(depth: f32) -> f32 {
+fn wind_cell(x: u32, y: u32) -> LocalWind {
+    let c = wind_field[y * WIND_DIM + x];
+    return LocalWind(vec2f(c.shift_x, c.shift_z), c.strength, c.stretch, unpack4x8unorm(c.trains));
+}
+
+fn mix_wind(a: LocalWind, b: LocalWind, t: f32) -> LocalWind {
+    return LocalWind(
+        mix(a.shift, b.shift, t),
+        mix(a.strength, b.strength, t),
+        mix(a.stretch, b.stretch, t),
+        mix(a.trains, b.trains, t),
+    );
+}
+
+// The wind at `world_xz`, between the centres of the four wind cells around it.
+fn local_wind(world_xz: vec2f) -> LocalWind {
+    let at = grid::world_cell(world_xz) * (f32(WIND_DIM) / f32(grid::WORLD_DIM)) - 0.5;
+    let inside = clamp(at, vec2f(0.0), vec2f(f32(WIND_DIM) - 1.001));
+    let low = vec2u(inside);
+    let t = fract(inside);
+    return mix_wind(
+        mix_wind(wind_cell(low.x, low.y), wind_cell(low.x + 1u, low.y), t.x),
+        mix_wind(wind_cell(low.x, low.y + 1u), wind_cell(low.x + 1u, low.y + 1u), t.x),
+        t.y,
+    );
+}
+
+fn wind_response(depth: f32, stretch: f32) -> vec4f {
     let wave_speed_squared = GRAVITY * min(depth, MAX_WAVE_DEPTH);
-    return min(abs(1.0 - sim.wind_speed * sim.wind_speed / wave_speed_squared), 1.0);
+    let speeds = sim.wind_speeds * stretch;
+    return min(abs(1.0 - speeds * speeds / wave_speed_squared), vec4f(1.0));
 }
 
-fn next_flow(flow: f32, from_cell: vec2f, to_cell: vec2f, rate_difference: f32, wind_drop: f32) -> f32 {
+fn next_flow(flow: f32, from_cell: vec2f, to_cell: vec2f, rate_difference: f32, wind_drop: vec4f, stretch: f32) -> f32 {
     let depth = face_depth(from_cell, to_cell);
     if depth <= 0.0 {
         return 0.0;
     }
-    let drop = (from_cell.x + from_cell.y) - (to_cell.x + to_cell.y) + wind_drop * wind_response(depth);
+    let drop = (from_cell.x + from_cell.y) - (to_cell.x + to_cell.y) + dot(wind_drop, wind_response(depth, stretch));
     let driven = flow + FLOW_GAIN * min(depth, MAX_WAVE_DEPTH) * drop + BULK_VISCOSITY * rate_difference;
     let friction = GRAVITY * STEP_SECONDS * MANNING_ROUGHNESS * MANNING_ROUGHNESS
         * abs(flow) * CELL_SPEED / pow(max(depth, MIN_FRICTION_DEPTH), 7.0 / 3.0);
     return critical_flow(driven / (1.0 + friction), depth);
 }
 
+// A window cell with what drives the flow across its edges: its ground and
+// water height, its depth change in the last step, and the wind's pressure
+// heads on it and local crest spacing.
+struct Driver {
+    cell: vec2i,
+    column: vec2f,
+    rate: f32,
+    heads: vec4f,
+    stretch: f32,
+}
+
+fn driver(cell: vec2i, column: vec2f) -> Driver {
+    let world = world_of_window(vec2f(cell));
+    let wind = local_wind(world);
+    let at = world + wind.shift;
+    let cycles = at.x * sim.wind_cycles_per_meter_x + at.y * sim.wind_cycles_per_meter_z - sim.wind_phases;
+    let heads = sim.wind_head * wind.strength * wind.trains * sin(TAU * fract(cycles));
+    return Driver(cell, column, scratch(cell), heads, wind.stretch);
+}
+
 // Next flow across the edge from window cell `lower` to `upper`, carrying
 // `flow` now, if this grid owns the edge; zero otherwise.
-fn edge_flow(lower: vec2i, upper: vec2i, flow: f32) -> f32 {
-    if !owns_edge(lower, upper) {
+fn edge_flow(lower: Driver, upper: Driver, flow: f32) -> f32 {
+    if !owns_edge(lower.cell, upper.cell) {
         return 0.0;
     }
-    let midpoint = (vec2f(lower) + vec2f(upper)) * 0.5 + vec2f(0.5);
+    let midpoint = (vec2f(lower.cell) + vec2f(upper.cell)) * 0.5 + vec2f(0.5);
     return next_flow(
         flow,
-        get_height(lower),
-        get_height(upper),
-        scratch(lower) - scratch(upper),
-        wind_head(lower) - wind_head(upper),
+        lower.column,
+        upper.column,
+        lower.rate - upper.rate,
+        lower.heads - upper.heads,
+        lower.stretch,
     ) * edge_fade(midpoint);
 }
 
@@ -478,17 +544,30 @@ fn update_flows(invocation_id: vec3<u32>) {
     }
     let minus_x = e - vec2i(1, 0);
     let minus_z = e - vec2i(0, 1);
+    let here_column = get_height(e);
+    let x_column = get_height(minus_x);
+    let z_column = get_height(minus_z);
+    let border_x = on_upper_border(e, 0);
+    let border_z = on_upper_border(e, 1);
+    let dry = here_column.y + x_column.y + z_column.y <= 0.0;
+    if dry && !border_x && !border_z {
+        set_flows(e, vec2f(0.0));
+        return;
+    }
+    let here = driver(e, here_column);
     set_flows(e, vec2f(
-        edge_flow(minus_x, e, get_flow_x(e)),
-        edge_flow(minus_z, e, get_flow_y(e)),
+        edge_flow(driver(minus_x, x_column), here, get_flow_x(e)),
+        edge_flow(driver(minus_z, z_column), here, get_flow_y(e)),
     ));
     let plus_x = e + vec2i(1, 0);
-    if on_upper_border(e, 0) && in_window(plus_x) {
-        set_flows(plus_x, vec2f(edge_flow(e, plus_x, get_flow_x(plus_x)), 0.0));
+    if border_x && in_window(plus_x) {
+        let next = driver(plus_x, get_height(plus_x));
+        set_flows(plus_x, vec2f(edge_flow(here, next, get_flow_x(plus_x)), 0.0));
     }
     let plus_z = e + vec2i(0, 1);
-    if on_upper_border(e, 1) && in_window(plus_z) {
-        set_flows(plus_z, vec2f(0.0, edge_flow(e, plus_z, get_flow_y(plus_z))));
+    if border_z && in_window(plus_z) {
+        let next = driver(plus_z, get_height(plus_z));
+        set_flows(plus_z, vec2f(0.0, edge_flow(here, next, get_flow_y(plus_z))));
     }
 }
 

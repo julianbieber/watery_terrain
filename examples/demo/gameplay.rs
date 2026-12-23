@@ -16,7 +16,7 @@ use bevy::{
 use bevy_sky_gradient::plugin::SkyboxMagnetTag;
 use watery_terrain::{
     Boat, BoatHull, FollowTerrainMarker, SpawnWateryTerrain, WaterDisplacement, WaterSink,
-    WaterSource, WateryTerrainPlugin, WateryTerrainSystems, WorldChunks,
+    WaterSource, WateryTerrainPlugin, WateryTerrainSystems, Wind, WorldChunks,
 };
 use watery_terrain_clipmap::{ClipmapPlugin, SpawnClipmapSurfaces, TerrainHeightMapMesh};
 use watery_terrain_sdf::{SdfPlugin, SdfShape, SpawnSdfSurfaces};
@@ -56,6 +56,7 @@ impl Plugin for GameplayPlugin {
         app.add_plugins(FreeCameraPlugin);
         app.add_systems(OnEnter(Screen::Gameplay), spawn_scene);
         app.add_systems(Update, circle_spheres.run_if(in_state(Screen::Gameplay)));
+        app.add_systems(Update, turn_wind.run_if(in_state(Screen::Gameplay)));
         app.add_systems(Update, paint_boat_model.run_if(in_state(Screen::Gameplay)));
         app.add_systems(
             FixedUpdate,
@@ -168,6 +169,8 @@ fn spawn_player_camera(mut commands: Commands, shadows: Res<Shadows>, renderer: 
     }
 }
 
+const WIND_TURN: f32 = std::f32::consts::FRAC_PI_4;
+
 const SDF_SHAPES: [SdfShape; 4] = [
     SdfShape::Smooth,
     SdfShape::Voxels { level: 0 },
@@ -180,6 +183,13 @@ fn cycle_sdf_shape(keys: Res<ButtonInput<KeyCode>>, mut shape: ResMut<SdfShape>)
         let at = SDF_SHAPES.iter().position(|s| s == &*shape).unwrap_or(0);
         *shape = SDF_SHAPES[(at + 1) % SDF_SHAPES.len()];
         info!(shape = ?*shape, "terrain shape");
+    }
+}
+
+fn turn_wind(keys: Res<ButtonInput<KeyCode>>, mut wind: ResMut<Wind>) {
+    if keys.just_pressed(KeyCode::KeyT) {
+        wind.direction = Vec2::from_angle(WIND_TURN).rotate(wind.direction);
+        info!(degrees = wind.direction.to_angle().to_degrees(), "wind");
     }
 }
 
