@@ -11,22 +11,23 @@ mod heightmap;
 pub mod render;
 mod setup;
 mod water_sim;
+mod wind;
 
 use avian3d::{PhysicsPlugins, prelude::PhysicsSchedulePlugin};
 use bevy::prelude::*;
 
 use crate::{
     boat::BoatPlugin, chunks::ChunkPlugin, grid::GridPlugin, render::SurfaceShaderPlugin,
-    water_sim::WaterSimPlugin,
+    water_sim::WaterSimPlugin, wind::WindPlugin,
 };
 
 pub use crate::{
     boat::{Boat, BoatHull},
     chunks::{FollowTerrainMarker, WorldChunks},
     setup::SpawnWateryTerrain,
-    water_sim::{
-        DEFAULT_WIND_DEGREES, DEFAULT_WIND_HEAD, DEFAULT_WIND_SPEED, DEFAULT_WIND_WAVELENGTH,
-        WaterAtObjects, WaterColumn, WaterDisplacement, WaterSink, WaterSource, Wind,
+    water_sim::{WaterAtObjects, WaterColumn, WaterDisplacement, WaterSink, WaterSource},
+    wind::{
+        DEFAULT_WIND_DEGREES, DEFAULT_WIND_HEAD, DEFAULT_WIND_SPEED, DEFAULT_WIND_WAVELENGTH, Wind,
     },
 };
 
@@ -63,12 +64,14 @@ impl<S: States> Plugin for WateryTerrainPlugin<S> {
                 despawn_scoped,
                 chunks::drop_world,
                 water_sim::stop_simulation,
+                wind::stop_wind,
             ),
         );
         app.add_plugins((
             GridPlugin,
             ChunkPlugin,
             WaterSimPlugin,
+            WindPlugin,
             SurfaceShaderPlugin,
             BoatPlugin,
         ));

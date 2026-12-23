@@ -12,6 +12,7 @@ use crate::{
     },
     grid::{chunk_of, chunk_origin},
     water_sim::start_simulation,
+    wind::start_wind,
 };
 
 /// Brings up `terrain` with a static collider per chunk and the window of
@@ -41,6 +42,9 @@ impl Command for SpawnWateryTerrain {
         world
             .run_system_cached(start_simulation)
             .expect("starting the water simulation");
+        world
+            .run_system_cached(start_wind)
+            .expect("starting the wind");
     }
 }
 
