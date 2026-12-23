@@ -22,7 +22,8 @@ use bevy::{
             StorageTextureAccess, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
             Texture, TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureView,
             binding_types::{
-                storage_buffer, storage_buffer_read_only, storage_buffer_sized, texture_storage_2d,
+                storage_buffer, storage_buffer_read_only, storage_buffer_read_only_sized,
+                storage_buffer_sized, texture_storage_2d,
             },
         },
         renderer::{RenderContext, RenderDevice, RenderGraphSystems, RenderQueue},
@@ -48,6 +49,7 @@ use crate::{
     grid::{
         CELLS_PER_METER, CHUNK_DIM, COARSE_FACTOR, ChunkCoord, WINDOW_CHUNKS, WINDOW_DIM, chunk_of,
     },
+    wind::{WIND_DIM, WaveTrains, Wind, WindField},
 };
 
 const WORKGROUP_SIZE: u32 = 8;
@@ -113,8 +115,6 @@ impl Plugin for WaterSimPlugin {
         app.add_plugins(ExtractResourcePlugin::<WaterSimSteps>::default());
         app.add_plugins(ExtractResourcePlugin::<ChunkLayout>::default());
         app.add_plugins(ExtractResourcePlugin::<StagingBuffers>::default());
-        app.add_plugins(ExtractResourcePlugin::<Wind>::default());
-        app.init_resource::<Wind>();
         let ready = ChunkGpuReady::default();
         app.insert_resource(ready.clone());
         app.init_resource::<WaterSimSteps>();
@@ -174,56 +174,6 @@ impl Plugin for WaterSimPlugin {
 /// render graph orders after this set.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WaterStep;
-
-/// The wind over the simulated water: a pressure head of `head` metres of
-/// water, rising and falling in crests `wavelength` metres apart, travels at
-/// `speed` metres per second towards `direction`, and pushes waves along with
-/// it. `direction` is a unit vector in world xz; `speed` stays below the
-/// sim's 3 m/s wave speed limit, and `wavelength` above one metre, for waves
-/// the grid can carry. Read by every sim step.
-#[derive(Resource, Clone, Copy, Debug, PartialEq, ExtractResource)]
-#[extract_app(RenderApp)]
-pub struct Wind {
-    pub direction: Vec2,
-    pub wavelength: f32,
-    pub speed: f32,
-    pub head: f32,
-}
-
-impl Wind {
-    /// Wind towards `degrees` counted from world +x towards +z.
-    pub fn towards_degrees(degrees: f32, wavelength: f32, speed: f32, head: f32) -> Self {
-        Self {
-            direction: Vec2::from_angle(degrees.to_radians()),
-            wavelength,
-            speed,
-            head,
-        }
-    }
-}
-
-impl Default for Wind {
-    fn default() -> Self {
-        Self::towards_degrees(
-            DEFAULT_WIND_DEGREES,
-            DEFAULT_WIND_WAVELENGTH,
-            DEFAULT_WIND_SPEED,
-            DEFAULT_WIND_HEAD,
-        )
-    }
-}
-
-/// Direction of the default [`Wind`], in degrees from world +x towards +z.
-pub const DEFAULT_WIND_DEGREES: f32 = 0.0;
-
-/// Crest spacing of the default [`Wind`], in metres.
-pub const DEFAULT_WIND_WAVELENGTH: f32 = 4.0;
-
-/// Speed of the default [`Wind`]'s crests, in metres per second.
-pub const DEFAULT_WIND_SPEED: f32 = 1.25;
-
-/// Pressure head of the default [`Wind`], in metres of water.
-pub const DEFAULT_WIND_HEAD: f32 = 0.01;
 
 /// A disc of `radius` metres around the entity's position that adds `rate`
 /// cubic metres of water per second, spread evenly over it, while its chunk
@@ -419,6 +369,7 @@ struct WaterRenderPipeline {
 struct WaterBindGroups {
     fine: BindGroup,
     coarse: BindGroup,
+    wind: WindField,
 }
 
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -455,6 +406,7 @@ fn drop_render_simulation(
     }
     commands.remove_resource::<WaterHeightTexture>();
     commands.remove_resource::<WindowHeights>();
+    commands.remove_resource::<WindField>();
     commands.remove_resource::<WaterBindGroups>();
     commands.remove_resource::<ChunkLayout>();
     commands.remove_resource::<StagingBuffers>();
@@ -481,7 +433,7 @@ fn run_water_sim(
     sources: If<Res<SourceBufferMain>>,
     wind: If<Res<Wind>>,
     mut sync: ResMut<CoarseSync>,
-    mut wind_phase: Local<f32>,
+    mut wind_phases: Local<Vec4>,
 ) {
     let Some((fine, coarse)) = grids(&pipeline, &pipeline_cache, &bind_groups) else {
         return;
@@ -492,19 +444,18 @@ fn run_water_sim(
 
     sync_centre(&mut pass, &fine, &coarse, &layout, &mut sync);
 
-    let wind_cycles_per_step = wind.speed / wind.wavelength * STEP_SECONDS;
-    let params = |id, object, step, wind_phase| SimParams {
+    let trains = WaveTrains::driven_by(&wind, bind_groups.wind.direction.unwrap_or(wind.direction));
+    let params = |id, object, step, wind_phases| SimParams {
         id,
         object,
         window_origin: layout.origin_uvec(),
         chunk: layout.centre_uvec(),
         step,
-        wind_phase,
-        wind_direction: wind.direction,
-        wind_cycles_per_meter: 1.0 / wind.wavelength,
         wind_head: wind.head,
-        wind_speed: wind.speed,
-        padding: 0,
+        wind_phases,
+        wind_cycles_per_meter_x: trains.cycles_per_meter_x,
+        wind_cycles_per_meter_z: trains.cycles_per_meter_z,
+        wind_speeds: trains.speeds,
     };
     let footprint = |grid: &Grid, radius: f32| {
         let cells_per_metre = CELLS_PER_METER as f32 / grid.coarsening as f32;
@@ -512,9 +463,9 @@ fn run_water_sim(
         cells.div_ceil(WORKGROUP_SIZE)
     };
     for _ in 0..steps.0.due {
-        *wind_phase = (*wind_phase + wind_cycles_per_step).rem_euclid(1.0);
+        *wind_phases = (*wind_phases + trains.cycles_per_second * STEP_SECONDS).fract();
         *step = step.wrapping_add(1).max(1);
-        let at = |id, object| params(id, object, *step, *wind_phase);
+        let at = |id, object| params(id, object, *step, *wind_phases);
         let cells = |pass: &mut ComputePass, grid: &Grid, id| {
             grid.dispatch(
                 pass,
@@ -548,7 +499,7 @@ fn run_water_sim(
     }
 
     for grid in [&fine, &coarse] {
-        grid.dispatch(&mut pass, &params(PASS_SAMPLE, 0, *step, *wind_phase), 1);
+        grid.dispatch(&mut pass, &params(PASS_SAMPLE, 0, *step, *wind_phases), 1);
     }
 }
 
@@ -644,12 +595,11 @@ struct SimParams {
     window_origin: UVec2,
     chunk: UVec2,
     step: u32,
-    wind_phase: f32,
-    wind_direction: Vec2,
-    wind_cycles_per_meter: f32,
     wind_head: f32,
-    wind_speed: f32,
-    padding: u32,
+    wind_phases: Vec4,
+    wind_cycles_per_meter_x: Vec4,
+    wind_cycles_per_meter_z: Vec4,
+    wind_speeds: Vec4,
 }
 
 pub(crate) fn start_simulation(
@@ -735,6 +685,7 @@ fn init_water_render(
                 texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::ReadOnly),
                 texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::ReadOnly),
                 texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::ReadOnly),
+                storage_buffer_read_only_sized(false, None),
             ),
         ),
     );
@@ -751,6 +702,7 @@ fn init_water_render(
                 ShaderDefVal::UInt("MAX_SOURCES".into(), MAX_SOURCES as u32),
                 ShaderDefVal::UInt("EDGE_FADE_CELLS".into(), EDGE_FADE_CELLS),
                 ShaderDefVal::UInt("STEPS_PER_SECOND".into(), STEPS_PER_SECOND),
+                ShaderDefVal::UInt("WIND_DIM".into(), WIND_DIM as u32),
                 ShaderDefVal::UInt("DRY_DEPTH_MM".into(), DRY_DEPTH_MM),
                 ShaderDefVal::UInt("COARSENING".into(), coarsening),
             ],
@@ -775,6 +727,7 @@ fn prepare_water_bindgroups(
     gpu_buffers: Res<RenderAssets<GpuShaderBuffer>>,
     water_images: If<Res<WaterHeightTexture>>,
     heights: If<Res<WindowHeights>>,
+    wind: If<Res<WindField>>,
     mut displacement: If<ResMut<DisplacementBuffer>>,
     displacement_main: If<Res<DisplacementBufferMain>>,
     mut sources: If<ResMut<SourceBuffer>>,
@@ -794,7 +747,7 @@ fn prepare_water_bindgroups(
     uploaded.items[..sources_main.buffer.len()].copy_from_slice(&sources_main.buffer);
     sources.buffer.write_buffer(&render_device, &render_queue);
 
-    if bind_groups.is_some() {
+    if bind_groups.is_some_and(|groups| groups.wind.cells == wind.cells) {
         return;
     }
     let image = |handle: &Handle<Image>| gpu_images.get(handle).map(|i| i.texture_view.clone());
@@ -809,6 +762,7 @@ fn prepare_water_bindgroups(
         Some(coarse_scratch),
         Some(samples),
         Some(active_groups),
+        Some(wind_cells),
     ) = (
         image(&heights.water),
         image(&water_images.flows),
@@ -820,6 +774,7 @@ fn prepare_water_bindgroups(
         image(&water_images.coarse_scratch),
         gpu_buffers.get(&water_images.samples),
         gpu_buffers.get(&water_images.active_groups),
+        gpu_buffers.get(&wind.cells),
     )
     else {
         return;
@@ -843,6 +798,7 @@ fn prepare_water_bindgroups(
                 other[1],
                 other[2],
                 other[3],
+                wind_cells.buffer.as_entire_buffer_binding(),
             )),
         )
     };
@@ -851,6 +807,7 @@ fn prepare_water_bindgroups(
     commands.insert_resource(WaterBindGroups {
         fine: bind_group(fine, coarse),
         coarse: bind_group(coarse, fine),
+        wind: WindField::clone(&wind),
     });
 }
 
