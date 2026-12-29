@@ -1,7 +1,9 @@
-// Ray marching of the window's terrain and water heightfields for the SDF
-// surface material: the view ray of a pixel, the max-mip traversal that finds
-// where it first meets a surface, and the depth that hit writes, shared by the
-// prepass and the forward entry points.
+// Ray marching of the window's terrain and water heightfields and the global
+// cloud heightfield for the SDF surface material: the view ray of a pixel,
+// the max-mip traversal that finds where it first meets a surface, and the
+// depth that hit writes, shared by the prepass and the forward entry points.
+// Terrain and water are half-spaces (solid below the height); clouds are a
+// slab [base, base + thickness] with air on both sides.
 
 import watery_terrain::grid;
 import watery_terrain::render::{heightfield, water_column};
@@ -27,9 +29,16 @@ struct Params {
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var coarse_ground_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var water_max: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var centre_water_max: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(108) var cloud_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109) var cloud_top_max: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var cloud_base_min: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var<uniform> params: Params;
 
 const SURFACE_LAND: u32 = 0u;
+
+const SURFACE_WATER: u32 = 1u;
+
+const SURFACE_CLOUD: u32 = 2u;
 
 const SMOOTH: u32 = 0xffffffffu;
 
@@ -121,6 +130,58 @@ fn water_column_at(cell: vec2i) -> water_column::Column {
     );
 }
 
+// Cloud base altitude and thickness at a world cell, from the global cloud
+// texture (R = base, G = thickness). Returns (base, thickness).
+fn cloud_sample(cell: vec2i) -> vec2f {
+    let texel = grid::cloud_texel(vec2f(cell));
+    let s = textureLoad(cloud_texture, texel, 0);
+    return vec2f(s.r, s.g);
+}
+
+// Cloud top altitude (base + thickness) at a world cell.
+fn cloud_top_at(cell: vec2i) -> f32 {
+    let cs = cloud_sample(cell);
+    return cs.x + cs.y;
+}
+
+// Cloud base altitude at a world cell.
+fn cloud_base_at(cell: vec2i) -> f32 {
+    return cloud_sample(cell).x;
+}
+
+// Normal of the cloud top or base surface at a world position, from the
+// heightfield gradient. `is_base` inverts the normal for the underside.
+// The step spans multiple cloud texels (each covers 16 world cells) so the
+// gradient reads the large-scale shape, not the texel grid. As the local
+// thickness falls toward zero the normal blends to vertical: at cloud edges
+// the gradient reads across texel boundaries and would tilt the normal away
+// from the sun, drawing dark lines where the cloud is thinnest.
+fn cloud_surface_normal(pos: vec3f, is_base: bool) -> vec3f {
+    let cell = grid::world_cell(pos.xz);
+    let step = 48.0;
+    var h_l: f32;
+    var h_r: f32;
+    var h_d: f32;
+    var h_u: f32;
+    if is_base {
+        h_l = cloud_base_at(vec2i(cell - vec2f(step, 0.0)));
+        h_r = cloud_base_at(vec2i(cell + vec2f(step, 0.0)));
+        h_d = cloud_base_at(vec2i(cell - vec2f(0.0, step)));
+        h_u = cloud_base_at(vec2i(cell + vec2f(0.0, step)));
+    } else {
+        h_l = cloud_top_at(vec2i(cell - vec2f(step, 0.0)));
+        h_r = cloud_top_at(vec2i(cell + vec2f(step, 0.0)));
+        h_d = cloud_top_at(vec2i(cell - vec2f(0.0, step)));
+        h_u = cloud_top_at(vec2i(cell + vec2f(0.0, step)));
+    }
+    var n = heightfield::normal(h_l, h_r, h_d, h_u, step);
+    n = select(n, -n, is_base);
+    let thickness = cloud_sample(vec2i(cell)).y;
+    let vertical = vec3f(0.0, select(-1.0, 1.0, !is_base), 0.0);
+    let blend = clamp(thickness / 8.0, 0.0, 1.0);
+    return normalize(mix(vertical, n, blend));
+}
+
 fn corners(cell: vec2i) -> vec4f {
     if params.surface == SURFACE_LAND {
         return vec4f(
@@ -157,6 +218,15 @@ fn node_max(node: vec2u, level: u32) -> f32 {
 fn surface_height(cell: vec2f) -> f32 {
     if params.surface == SURFACE_LAND {
         return heightfield::sample(ground_texture, cell, params.window_origin);
+    }
+    if params.surface == SURFACE_CLOUD {
+        let c = heightfield::corners(cell);
+        return heightfield::mix_corners(vec4f(
+            cloud_top_at(c.origin),
+            cloud_top_at(c.origin + vec2i(1, 0)),
+            cloud_top_at(c.origin + vec2i(0, 1)),
+            cloud_top_at(c.origin + vec2i(1, 1)),
+        ), c.fraction);
     }
     let c = heightfield::corners(cell);
     return heightfield::mix_corners(vec4f(
@@ -236,10 +306,126 @@ fn patch_root(h: vec4f, uv0: vec2f, duv: vec2f, y0: f32, dy: f32, length: f32) -
     return -1.0;
 }
 
+// Where `ray` first meets the cloud slab [base, base + thickness], before
+// `t_limit`. Marches in world space, sampling the global cloud texture
+// directly — the cloud texture covers the whole world at CLOUD_DIM
+// resolution, so window-relative pyramid traversal does not apply. With
+// `params.voxel_level` set, the cloud is quantized to boxes of that many
+// cells.
+fn march_clouds(ray: Ray, t_limit: f32) -> Hit {
+    // Y-bounding: reject rays that cannot enter the cloud's Y range, and
+    // clamp the march to the range intersection. The bounds are global
+    // (highest top, lowest base over the whole field), so this is
+    // conservative — a ray can still march through empty space within the
+    // range — but it eliminates the majority of sky pixels outright.
+    let top_max = textureLoad(cloud_top_max, vec2u(0u), 0).r;
+    let base_min = textureLoad(cloud_base_min, vec2u(0u), 0).r;
+    if ray.direction.y > 0.0 && ray.origin.y >= top_max {
+        return miss();
+    }
+    if ray.direction.y < 0.0 && ray.origin.y <= base_min {
+        return miss();
+    }
+    var t_end = t_limit;
+    if ray.direction.y > 0.0 {
+        t_end = min(t_end, (top_max - ray.origin.y) / ray.direction.y);
+    } else if ray.direction.y < 0.0 {
+        t_end = min(t_end, (base_min - ray.origin.y) / ray.direction.y);
+    }
+
+    var t = max(ray.t_min, 0.0);
+    var prev_t = t;
+    let voxels = params.voxel_level != SMOOTH;
+    let voxel_cells = select(1.0, f32(1u << min(params.voxel_level, 10u)), voxels);
+
+    for (var i = 0u; i < MAX_ITERATIONS; i++) {
+        if t >= t_end {
+            break;
+        }
+        let pos = ray.origin + ray.direction * t;
+        var cell = grid::world_cell(pos.xz);
+        if voxels {
+            cell = floor(cell / voxel_cells) * voxel_cells;
+        }
+        let texel = grid::cloud_texel(cell);
+        let s = textureLoad(cloud_texture, texel, 0);
+        let base = s.r;
+        let top = base + s.g;
+
+        if s.g > 0.0 && pos.y >= base && pos.y <= top {
+            // Inside the slab. Binary-search between prev_t and t for the
+            // exact boundary crossing.
+            var lo = prev_t;
+            var hi = t;
+            for (var j = 0u; j < 12u; j++) {
+                let mid = (lo + hi) * 0.5;
+                let mp = ray.origin + ray.direction * mid;
+                var mcell = grid::world_cell(mp.xz);
+                if voxels {
+                    mcell = floor(mcell / voxel_cells) * voxel_cells;
+                }
+                let mtexel = grid::cloud_texel(mcell);
+                let ms = textureLoad(cloud_texture, mtexel, 0);
+                if ms.g > 0.0 && mp.y >= ms.r && mp.y <= ms.r + ms.g {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let hit_pos = ray.origin + ray.direction * hi;
+            var normal: vec3f;
+            if voxels {
+                // Face normal of the box the ray entered: compare the last
+                // outside position with the slab at the hit cell.
+                let lo_pos = ray.origin + ray.direction * lo;
+                var lo_cell = grid::world_cell(lo_pos.xz);
+                lo_cell = floor(lo_cell / voxel_cells) * voxel_cells;
+                var hi_cell = grid::world_cell(hit_pos.xz);
+                hi_cell = floor(hi_cell / voxel_cells) * voxel_cells;
+                let hs = textureLoad(cloud_texture, grid::cloud_texel(hi_cell), 0);
+                if lo_cell.x != hi_cell.x {
+                    normal = vec3f(select(1.0, -1.0, lo_cell.x < hi_cell.x), 0.0, 0.0);
+                } else if lo_cell.y != hi_cell.y {
+                    normal = vec3f(0.0, 0.0, select(1.0, -1.0, lo_cell.y < hi_cell.y));
+                } else if lo_pos.y > hs.r + hs.g {
+                    normal = vec3f(0.0, 1.0, 0.0);
+                } else {
+                    normal = vec3f(0.0, -1.0, 0.0);
+                }
+            } else if abs(ray.direction.y) <= 0.001 {
+                normal = normalize(vec3f(-ray.direction.x, 0.0, -ray.direction.z));
+            } else {
+                normal = cloud_surface_normal(hit_pos, ray.direction.y > 0.0);
+            }
+            return Hit(true, hi, hit_pos, normal);
+        }
+
+        prev_t = t;
+        // Adaptive step: large when far from the slab in y, small when close.
+        // Capped so thin clouds are not stepped over.
+        var dist_y = 1e30;
+        if s.g > 0.0 {
+            if pos.y < base {
+                dist_y = base - pos.y;
+            } else if pos.y > top {
+                dist_y = pos.y - top;
+            } else {
+                dist_y = 0.0;
+            }
+        }
+        let step = clamp(dist_y * 0.5, 0.5, 20.0);
+        t += step;
+    }
+    return miss();
+}
+
 // Where `ray` first meets the marched surface within the window, before
 // `t_limit`. With `params.voxel_level` set, the surface is the boxes of that
 // pyramid level instead, each as high as the highest point under it.
 fn march(ray: Ray, t_limit: f32) -> Hit {
+    if params.surface == SURFACE_CLOUD {
+        return march_clouds(ray, t_limit);
+    }
     let window = f32(grid::WINDOW_DIM);
     let first = window_first_cell();
     let oc = grid::world_cell(ray.origin.xz) - vec2f(first);

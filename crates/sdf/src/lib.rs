@@ -1,11 +1,13 @@
-//! The terrain and water of `watery_terrain` ray-marched over the window's
-//! heightfields in the fragment shader, lit by Bevy's PBR from the host's
-//! materials and sorted against meshes through the depth buffer. Add
+//! The terrain, water and clouds of `watery_terrain` ray-marched over the
+//! window's heightfields in the fragment shader, lit by Bevy's PBR from the
+//! host's materials and sorted against meshes through the depth buffer. Add
 //! [`SdfPlugin`] beside `WateryTerrainPlugin` and queue [`SpawnSdfSurfaces`]
 //! after `SpawnWateryTerrain`.
 //!
 //! The water is see-through only for cameras with a `DepthPrepass`; for any
-//! other camera it is opaque.
+//! other camera it is opaque. Clouds are a global heightfield (not windowed)
+//! loaded as a [`CloudField`] resource, interpreted as a slab [base, base +
+//! thickness] rather than a half-space like terrain and water.
 
 mod pyramid;
 
@@ -18,13 +20,14 @@ use bevy::{
     pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
     prelude::*,
     render::render_resource::{
-        AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        TextureDimension, TextureFormat, TextureUsages,
     },
     shader::{ShaderRef, load_shader_library},
 };
 use watery_terrain::{
     WateryTerrainSystems,
-    render::{ChunkLayout, TerrainScoped, WindowHeights, shift_window},
+    render::{ChunkLayout, CloudField, TerrainScoped, WindowHeights, shift_window},
 };
 
 use crate::pyramid::{PyramidPlugin, Pyramids};
@@ -55,12 +58,15 @@ impl Plugin for SdfPlugin {
     }
 }
 
-/// Spawns the ray-marched water and land, looking like `water` and `land`,
-/// over the window `SpawnWateryTerrain` brought up; queue it after that
-/// command. The heightfields supply their shape and [`SdfShape`] its style.
+/// Spawns the ray-marched water, land and clouds, looking like `water`,
+/// `land` and `cloud`, over the window `SpawnWateryTerrain` brought up; queue
+/// it after that command. The heightfields supply their shape and [`SdfShape`]
+/// its style. The cloud heightmap must be loaded as a [`CloudField`]
+/// resource before this command runs.
 pub struct SpawnSdfSurfaces {
     pub water: StandardMaterial,
     pub land: StandardMaterial,
+    pub cloud: StandardMaterial,
 }
 
 impl Command for SpawnSdfSurfaces {
@@ -102,6 +108,8 @@ const LAND: u32 = 0;
 
 const WATER: u32 = 1;
 
+const CLOUD: u32 = 2;
+
 #[derive(ShaderType, Debug, Clone, Copy, Reflect)]
 struct SdfParams {
     window_origin: UVec2,
@@ -126,12 +134,35 @@ struct SdfSurface {
     water_max: Handle<Image>,
     #[texture(106, sample_type = "float", filterable = false, visibility(fragment))]
     centre_water_max: Handle<Image>,
+    #[texture(108, sample_type = "float", filterable = false, visibility(fragment))]
+    cloud: Handle<Image>,
+    #[texture(109, sample_type = "float", filterable = false, visibility(fragment))]
+    cloud_top_max: Handle<Image>,
+    #[texture(110, sample_type = "float", filterable = false, visibility(fragment))]
+    cloud_base_min: Handle<Image>,
     #[uniform(107, visibility(fragment))]
     params: SdfParams,
 }
 
 fn embedded_shader(path: AssetPath<'static>) -> ShaderRef {
     ShaderRef::Path(path.with_source("embedded"))
+}
+
+fn scalar_texture(value: f32, images: &mut Assets<Image>) -> Handle<Image> {
+    let mut image = Image::new(
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        value.to_le_bytes().to_vec(),
+        TextureFormat::R32Float,
+        RenderAssetUsages::all(),
+    );
+    image.texture_descriptor.usage |=
+        TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+    images.add(image)
 }
 
 impl MaterialExtension for SdfSurface {
@@ -190,6 +221,7 @@ fn spawn_surfaces(
     In(surfaces): In<SpawnSdfSurfaces>,
     mut commands: Commands,
     heights: Res<WindowHeights>,
+    clouds: Option<Res<CloudField>>,
     layout: Res<ChunkLayout>,
     shape: Res<SdfShape>,
     mut images: ResMut<Assets<Image>>,
@@ -198,6 +230,13 @@ fn spawn_surfaces(
 ) {
     let pyramids = Pyramids::new(&mut images);
     let mesh = meshes.add(proxy_mesh());
+    let (cloud_texture, cloud_top_max, cloud_base_min) = clouds
+        .map(|c| (c.texture.clone(), c.top_max.clone(), c.base_min.clone()))
+        .unwrap_or_else(|| {
+            let top_max = scalar_texture(-1e30, &mut images);
+            let base_min = scalar_texture(1e30, &mut images);
+            (heights.ground.clone(), top_max, base_min)
+        });
     let mut surface = |base: StandardMaterial, kind: u32| {
         MeshMaterial3d(materials.add(ExtendedMaterial {
             base,
@@ -209,6 +248,9 @@ fn spawn_surfaces(
                 coarse_ground: heights.coarse_ground.clone(),
                 water_max: pyramids.water.clone(),
                 centre_water_max: pyramids.centre_water.clone(),
+                cloud: cloud_texture.clone(),
+                cloud_top_max: cloud_top_max.clone(),
+                cloud_base_min: cloud_base_min.clone(),
                 params: SdfParams {
                     window_origin: layout.origin_uvec(),
                     centre: layout.centre_uvec(),
@@ -233,14 +275,22 @@ fn spawn_surfaces(
         },
         WATER,
     );
+    let cloud = surface(
+        StandardMaterial {
+            alpha_mode: AlphaMode::Blend,
+            ..surfaces.cloud
+        },
+        CLOUD,
+    );
     commands.spawn((TerrainScoped, NoFrustumCulling, Mesh3d(mesh.clone()), land));
     commands.spawn((
         TerrainScoped,
         NoFrustumCulling,
         NotShadowCaster,
-        Mesh3d(mesh),
+        Mesh3d(mesh.clone()),
         water,
     ));
+    commands.spawn((TerrainScoped, NoFrustumCulling, Mesh3d(mesh), cloud));
     commands.insert_resource(pyramids);
 }
 

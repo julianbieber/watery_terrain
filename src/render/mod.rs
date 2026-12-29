@@ -14,6 +14,7 @@ use bevy::{
 pub use crate::{
     TerrainScoped,
     chunks::{ChunkLayout, WindowHeights, shift_window},
+    clouds::{CLOUD_DIM, CloudField},
     water_sim::{DRY_DEPTH_MM, WaterStep},
 };
 
