@@ -6,6 +6,7 @@
 
 mod boat;
 mod chunks;
+mod clouds;
 pub mod grid;
 mod heightmap;
 pub mod render;
@@ -24,6 +25,7 @@ use crate::{
 pub use crate::{
     boat::{Boat, BoatHull},
     chunks::{FollowTerrainMarker, WorldChunks},
+    clouds::{CLOUD_DIM, CloudField},
     setup::SpawnWateryTerrain,
     water_sim::{WaterAtObjects, WaterColumn, WaterDisplacement, WaterSink, WaterSource},
     wind::{

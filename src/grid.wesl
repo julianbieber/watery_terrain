@@ -16,6 +16,8 @@ const COARSE_FACTOR: u32 = constants::COARSE_FACTOR;
 
 const COARSE_CHUNK_DIM: u32 = CHUNK_DIM / COARSE_FACTOR;
 
+const CLOUD_DIM: u32 = constants::CLOUD_DIM;
+
 // Continuous world cell coordinates of `world_xz`; cell `i` spans [i, i + 1).
 fn world_cell(world_xz: vec2f) -> vec2f {
     return world_xz * CELLS_PER_METER + f32(WORLD_DIM) * 0.5;
@@ -52,4 +54,11 @@ fn texel_on(cell: vec2i, window_origin: vec2u, chunk_dim: u32) -> vec2u {
     let first = vec2i(window_origin * chunk_dim);
     let inside = vec2u(clamp(cell, first, first + i32(chunk_dim * constants::WINDOW_CHUNKS) - 1));
     return ((inside / chunk_dim) % constants::WINDOW_CHUNKS) * chunk_dim + inside % chunk_dim;
+}
+
+// Texel of the cloud texture holding continuous world cell coordinates `cell`,
+// clamped to the texture's edge so reads past the world repeat it.
+fn cloud_texel(cell: vec2f) -> vec2u {
+    let uv = clamp(cell / f32(WORLD_DIM), vec2f(0.0), vec2f(1.0));
+    return vec2u(uv * f32(CLOUD_DIM - 1u));
 }

@@ -15,8 +15,8 @@ use bevy::{
 };
 use bevy_sky_gradient::plugin::SkyboxMagnetTag;
 use watery_terrain::{
-    Boat, BoatHull, FollowTerrainMarker, SpawnWateryTerrain, WaterDisplacement, WaterSink,
-    WaterSource, WateryTerrainPlugin, WateryTerrainSystems, Wind, WorldChunks,
+    Boat, BoatHull, CloudField, FollowTerrainMarker, SpawnWateryTerrain, WaterDisplacement,
+    WaterSink, WaterSource, WateryTerrainPlugin, WateryTerrainSystems, Wind, WorldChunks,
 };
 use watery_terrain_clipmap::{ClipmapPlugin, SpawnClipmapSurfaces, TerrainHeightMapMesh};
 use watery_terrain_sdf::{SdfPlugin, SdfShape, SpawnSdfSurfaces};
@@ -198,6 +198,7 @@ fn spawn_scene(
     renderer: Res<Renderer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut standard_materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     asset_server: Res<AssetServer>,
 ) {
     commands.queue(SpawnWateryTerrain {
@@ -216,7 +217,25 @@ fn spawn_scene(
             water,
             land,
         }),
-        Renderer::RayMarched => commands.queue(SpawnSdfSurfaces { water, land }),
+        Renderer::RayMarched => {
+            let cloud_path = std::path::Path::new("assets/clouds.bin");
+            let cloud_field = if cloud_path.exists() {
+                CloudField::load(cloud_path, &mut images)
+            } else {
+                info!(
+                    "no assets/clouds.bin, run `just terrain-fetch` to download it; using a uniform cloud layer"
+                );
+                CloudField::uniform(120.0, 30.0, &mut images)
+            };
+            commands.insert_resource(cloud_field);
+            let cloud = StandardMaterial {
+                base_color: Color::srgb(0.9, 0.9, 0.95),
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 1.0,
+                ..default()
+            };
+            commands.queue(SpawnSdfSurfaces { water, land, cloud });
+        }
     };
 
     commands.spawn((

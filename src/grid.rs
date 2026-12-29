@@ -95,6 +95,7 @@ impl Plugin for GridPlugin {
                 ShaderDefVal::UInt("WORLD_CHUNKS".into(), WORLD_CHUNKS),
                 ShaderDefVal::UInt("WINDOW_CHUNKS".into(), WINDOW_CHUNKS),
                 ShaderDefVal::UInt("COARSE_FACTOR".into(), COARSE_FACTOR),
+                ShaderDefVal::UInt("CLOUD_DIM".into(), crate::clouds::CLOUD_DIM),
             ];
         });
     }
