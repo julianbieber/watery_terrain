@@ -219,15 +219,6 @@ fn surface_height(cell: vec2f) -> f32 {
     if params.surface == SURFACE_LAND {
         return heightfield::sample(ground_texture, cell, params.window_origin);
     }
-    if params.surface == SURFACE_CLOUD {
-        let c = heightfield::corners(cell);
-        return heightfield::mix_corners(vec4f(
-            cloud_top_at(c.origin),
-            cloud_top_at(c.origin + vec2i(1, 0)),
-            cloud_top_at(c.origin + vec2i(0, 1)),
-            cloud_top_at(c.origin + vec2i(1, 1)),
-        ), c.fraction);
-    }
     let c = heightfield::corners(cell);
     return heightfield::mix_corners(vec4f(
         water_column::surface(water_column_at(c.origin)),
